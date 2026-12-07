@@ -149,6 +149,20 @@ static int head_screen_attach(Model *m){
   m->hs_on=1;
   return 0;
 }
+int model_load_memory(Model *m, const char *path){
+  if(!m || !path) return -1;
+  if(!m->hs.T){ fprintf(stderr,"memory: needs a model packed with --fast-head\n"); return -1; }
+  CorrMem *M=malloc(sizeof *M);
+  if(!M) return -1;
+  if(mem_load(M,path,m->c.dim,m->c.vocab)){
+    fprintf(stderr,"memory: cannot load %s (missing, corrupt or learned with another model)\n",path);
+    free(M); return -1;
+  }
+  if(m->mem){ mem_free(m->mem); free(m->mem); }
+  m->mem=M;
+  fprintf(stderr,"memory: %d notes loaded from %s (c=%.1f tau=%.4f)\n",M->n,path,M->c,M->tau);
+  return 0;
+}
 int model_set_head_cand(Model *m, i32 ncand){
   if(!m || !m->hs.T) return -1;              /* el modelo no trae criba */
   if(ncand<0){ m->hs_on=0; return 0; }
@@ -437,6 +451,7 @@ void model_free(Model *m){
   }
   free(m->skip_layer); m->skip_layer=NULL;
   hs_free(&m->hs); m->hs_on=0;
+  if(m->mem){ mem_free(m->mem); free(m->mem); m->mem=NULL; }
   free(m->swap_path); m->swap_path=NULL;
   free(m->src_path); m->src_path=NULL;
   if(m->tok){ tok_free(m->tok); free(m->tok); m->tok=NULL; }

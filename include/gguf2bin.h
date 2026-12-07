@@ -55,6 +55,7 @@ typedef struct {
   /* v5.2 añade head_cand (layout cambia: recompilar clientes). */
   int      head_cand;       /* criba del head (modelos --fast-head): 0 = por defecto (4096
                                candidatos), <0 = desactivar, >0 = nº de candidatos */
+  const char *memory_path;  /* memoria de correcciones (.g2bm de g2b_learn) o NULL */
 } g2b_config;
 
 typedef struct {
@@ -133,6 +134,17 @@ typedef struct {
                            256 recomendado). Calibra con calib_path o el corpus embebido. */
 } g2b_pack_opts;
 g2b_error g2b_pack(const char *gguf, const char *out, const g2b_pack_opts *o);
+
+/* ── aprender sin gradientes: memoria de correcciones ─────────────────── */
+/* Lee data_path (.jsonl de conversaciones o texto plano) con el modelo de la
+ * sesión, apunta lo que falla y escribe la memoria en out_path. passes>1 añade
+ * repasos de auto-corrección. Requiere un modelo empaquetado con --fast-head. */
+g2b_error g2b_learn(g2b_session *s, const char *data_path, const char *out_path,
+                    int passes, int max_examples);
+
+/* Pérdida/acierto top-1 sobre los tokens del asistente de un .jsonl; con
+ * mem_path compara modelo solo vs modelo+memoria. Imprime el resultado. */
+g2b_error g2b_eval(g2b_session *s, const char *data_path, const char *mem_path, int max_examples);
 
 /* ── utilidades ───────────────────────────────────────────────────────── */
 g2b_error g2b_vk_probe(char *report, int buflen);  /* sonda Vulkan, texto humano */

@@ -191,6 +191,9 @@ g2b_error g2b_open(const char *path, const g2b_config *cfg, g2b_session **out){
   if(s->cfg.head_cand && s->m.hs.T && model_set_head_cand(&s->m,s->cfg.head_cand)){
     model_free(&s->m); free(s->src_path); free(s); return G2B_ERR_OOM;
   }
+  if(s->cfg.memory_path && model_load_memory(&s->m,s->cfg.memory_path)){
+    model_free(&s->m); free(s->src_path); free(s); return G2B_ERR_FORMAT;
+  }
   if(s->cfg.gpu && s->m.hs_on)
     fprintf(stderr,"[gpu] head screening is active - dual band not used\n");
   else if(s->cfg.gpu && !vk_dual_start(&s->m,path))
@@ -746,6 +749,19 @@ g2b_error g2b_pack(const char *gguf, const char *out, const g2b_pack_opts *o){
   model_free(&m);
   remove(tmp);
   return rc;
+}
+
+g2b_error g2b_learn(g2b_session *s, const char *data_path, const char *out_path,
+                    int passes, int max_examples){
+  if(!s || !data_path || !out_path) return G2B_ERR_IO;
+  if(!s->m.tok || !s->m.hs.T) return G2B_ERR_UNSUPPORTED;
+  return learn_file(&s->m,data_path,out_path,passes,max_examples,0)?G2B_ERR_FORMAT:G2B_OK;
+}
+
+g2b_error g2b_eval(g2b_session *s, const char *data_path, const char *mem_path, int max_examples){
+  if(!s || !data_path) return G2B_ERR_IO;
+  if(!s->m.tok || !s->m.hs.T) return G2B_ERR_UNSUPPORTED;
+  return learn_eval(&s->m,data_path,mem_path,max_examples)?G2B_ERR_FORMAT:G2B_OK;
 }
 
 /* ── bench (min-of-3, movido de main.c) ───────────────────────────── */

@@ -15,9 +15,9 @@
 /* Construye g2b_config desde los flags comunes run/chat/bench/ppl. */
 static void fill_cfg(g2b_config *c, i32 ctx, int nthr, int q8kv, int f32kv,
                      u64 max_ram_mb, const char *swap, int fast,
-                     int gpu, const char *lora, u64 seed, int head_cand){
+                     int gpu, const char *lora, u64 seed, int head_cand, const char *memory){
   memset(c,0,sizeof *c);
-  c->head_cand=head_cand;
+  c->head_cand=head_cand; c->memory_path=memory;
   c->ctx=ctx; c->threads=nthr;
   c->q8_kv = f32kv?0:(q8kv?1:-1);
   c->max_ram_bytes=max_ram_mb<<20;
@@ -52,7 +52,11 @@ static void usage(const char *a0){
   "  %s verify <model.g2bx>\n"
   "  %s bench  <model> [-n N] [--prefill N]\n"
     "  %s chat   <model> [-n N] [-t TEMP] [--system TXT|--no-system] [--no-think|--think]\n"
-    "  %s ppl    <model> [-f file|-] [-n max_tokens]\n\n"
+    "  %s ppl    <model> [-f file|-] [-n max_tokens]\n"
+    "  %s eval   <model> <data.jsonl> [--memory FILE] [-n max]   loss/top1 on assistant tokens, model vs +memory\n"
+    "  %s learn  <model> <data.jsonl|text.txt> <out.g2bm> [--passes 2] [-n max_examples]\n"
+    "                     gradient-free learning: reads the data once, notes what the model\n"
+    "                     gets wrong; use it with --memory out.g2bm (needs a --fast-head model)\n\n"
     "RAM / context (run, chat, bench):\n"
     "      -c N / --ctx N     effective context (KV cache) at runtime (default: model's)\n"
     "      --q8-kv            quantized Q8_0 KV cache (~3.8x less RAM than F32)\n"
@@ -63,14 +67,15 @@ static void usage(const char *a0){
     "      --threads N        OpenMP core count (default: all)\n"
      "      --drop N           skip the N least-influential blocks (ShortGPT)\n"
     "      --head-cand N      fast-head models: candidates rescored exactly (default 4096)\n"
-    "      --no-fast-head     fast-head models: use the full head instead\n\n"
+    "      --no-fast-head     fast-head models: use the full head instead\n"
+    "      --memory FILE      apply a correction memory written by 'learn'\n\n"
     "bench extras:\n"
     "      --prefill N        measure prompt-processing tok/s (no logits)\n\n"
     "Examples:\n"
     "  %s run qwen.g2bx \"The capital of France is\" -n 20 -t 0\n"
     "  %s chat llama.g2bx --fast --q8-kv -n 256\n"
     "  %s bench qwen.g2bx --max-ram 2048\n",
-    a0,a0,a0,a0,a0,a0,a0,a0,a0,a0,a0);
+    a0,a0,a0,a0,a0,a0,a0,a0,a0,a0,a0,a0,a0);
 }
 
 static int cmd_pack(int argc, char **argv){
@@ -136,7 +141,7 @@ static int cmd_run(int argc, char **argv){
     }
   }
   g2b_config cfg;
-  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,co.gpu,cyber,co.seed,co.head_cand);
+  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,co.gpu,cyber,co.seed,co.head_cand,co.memory);
   g2b_session *s=NULL;
   if(g2b_open(path,&cfg,&s)!=G2B_OK){ fprintf(stderr,"run: cannot open %s\n",path); return 1; }
   if(co.seed) fprintf(stderr,"seed=%llu\n",(unsigned long long)co.seed);
@@ -185,7 +190,7 @@ static int cmd_ppl(int argc, char **argv){
     else if(!strcmp(argv[i],"--cyber")&&i+1<argc) cyber=argv[++i];
   }
   g2b_config cfg;
-  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,0,0,cyber,0,co.head_cand);
+  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,0,0,cyber,0,co.head_cand,co.memory);
   g2b_session *s=NULL;
   if(g2b_open(path,&cfg,&s)!=G2B_OK){ fprintf(stderr,"ppl: cannot open %s\n",path); return 1; }
   if(co.ndrop>0) g2b_autodrop(s,co.ndrop);
@@ -210,6 +215,44 @@ static int cmd_ppl(int argc, char **argv){
   printf("ppl(%s): tokens=%d evaluated=%d nll/token=%.4f perplexity=%.3f\n",
     path,pr.tokens,pr.evaluated,pr.nll_per_token,pr.perplexity);
   g2b_close(s); return 0;
+}
+
+/* learn: lee un dataset y escribe la memoria de correcciones (sin gradientes). */
+static int cmd_learn(int argc, char **argv){
+  if(argc<5){ usage(argv[0]); return 1; }
+  int passes=2, maxex=0;
+  OptsCommon co; opts_common_init(&co);
+  for(int i=5;i<argc;i++){
+    if(opts_common_try(&co,argc,argv,&i)) continue;
+    if(!strcmp(argv[i],"--passes")&&i+1<argc) passes=atoi(argv[++i]);
+    else if((!strcmp(argv[i],"-n")||!strcmp(argv[i],"--max"))&&i+1<argc) maxex=atoi(argv[++i]);
+  }
+  g2b_config cfg;
+  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,0,NULL,0,co.head_cand,NULL);
+  g2b_session *s=NULL;
+  if(g2b_open(argv[2],&cfg,&s)!=G2B_OK){ fprintf(stderr,"learn: cannot open %s\n",argv[2]); return 1; }
+  g2b_error e=g2b_learn(s,argv[3],argv[4],passes,maxex);
+  if(e==G2B_ERR_UNSUPPORTED) fprintf(stderr,"learn: the model needs a tokenizer and must be packed with --fast-head\n");
+  else if(e) fprintf(stderr,"learn: failed\n");
+  g2b_close(s); return e?1:0;
+}
+
+static int cmd_eval(int argc, char **argv){
+  if(argc<4){ usage(argv[0]); return 1; }
+  int maxex=0; const char *mem=NULL;
+  OptsCommon co; opts_common_init(&co);
+  for(int i=4;i<argc;i++){
+    if(opts_common_try(&co,argc,argv,&i)) continue;
+    if(!strcmp(argv[i],"-n")&&i+1<argc) maxex=atoi(argv[++i]);
+  }
+  mem=co.memory;
+  g2b_config cfg;
+  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,0,NULL,0,co.head_cand,NULL);
+  g2b_session *s=NULL;
+  if(g2b_open(argv[2],&cfg,&s)!=G2B_OK){ fprintf(stderr,"eval: cannot open %s\n",argv[2]); return 1; }
+  g2b_error e=g2b_eval(s,argv[3],mem,maxex);
+  if(e) fprintf(stderr,"eval: failed\n");
+  g2b_close(s); return e?1:0;
 }
 
 static int cmd_synth(int argc, char **argv){
@@ -238,7 +281,7 @@ static int cmd_chat(int argc, char **argv){
     else if(!strcmp(argv[i],"--no-system")){ no_sys=1; sys_txt=NULL; }
   }
   g2b_config cfg;
-  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,co.gpu,NULL,co.seed,co.head_cand);
+  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,co.gpu,NULL,co.seed,co.head_cand,co.memory);
   g2b_session *s=NULL;
   if(g2b_open(path,&cfg,&s)!=G2B_OK){ fprintf(stderr,"chat: cannot open %s\n",path); return 1; }
   if(co.seed) fprintf(stderr,"seed=%llu\n",(unsigned long long)co.seed);
@@ -283,7 +326,7 @@ static int cmd_bench(int argc, char **argv){
     else if(!strcmp(argv[i],"--json")) json=1;
   }
   g2b_config cfg;
-  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,co.gpu,NULL,0,co.head_cand);
+  fill_cfg(&cfg,co.ctx,co.threads,co.q8kv,co.f32kv,co.max_ram_mb,co.swap,co.fast,co.gpu,NULL,0,co.head_cand,co.memory);
   g2b_session *s=NULL;
   if(g2b_open(argv[2],&cfg,&s)!=G2B_OK){ fprintf(stderr,"bench: cannot open %s\n",argv[2]); return 1; }
   if(co.ndrop>0) g2b_autodrop(s,co.ndrop);
@@ -328,6 +371,8 @@ int main(int argc, char **argv){
   if(!strcmp(argv[1],"info"))  return cmd_info(argc,argv);
   if(!strcmp(argv[1],"run"))   return cmd_run(argc,argv);
   if(!strcmp(argv[1],"synth")) return cmd_synth(argc,argv);
+  if(!strcmp(argv[1],"learn")) return cmd_learn(argc,argv);
+  if(!strcmp(argv[1],"eval")) return cmd_eval(argc,argv);
   if(!strcmp(argv[1],"bench")) return cmd_bench(argc,argv);
   if(!strcmp(argv[1],"chat"))  return cmd_chat(argc,argv);
   if(!strcmp(argv[1],"ppl"))   return cmd_ppl(argc,argv);

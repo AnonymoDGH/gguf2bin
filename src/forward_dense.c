@@ -62,13 +62,19 @@ void fma_hd(f32 *dst, const f32 *src, f32 scale, i32 n){
 
 /* Head común a todos los forwards. */
 int model_head(Model *m, f32 *x, f32 *logits, f32 *row){
-  if(m->hs_on){ hs_logits(&m->hs,x,logits); return 0; }
-  Slot *out=slot_get(m,R_OUTPUT,-1);
-  if(!out) out=slot_get(m,R_TOK_EMBD,-1);
-  if(require_slot(out,"output",-1)) return -1;
-  /* dual band CPU+GPU: si el worker Vulkan está activo, reparte el head */
-  if(vk_head_dual(logits,x,slot_ptr(m,out),out->type,m->c.dim,m->c.vocab)) return 0;
-  matmul_q(logits,x,slot_ptr(m,out),out->type,m->c.dim,m->c.vocab,row);
+  if(m->hs_on) hs_logits(&m->hs,x,logits);
+  else {
+    Slot *out=slot_get(m,R_OUTPUT,-1);
+    if(!out) out=slot_get(m,R_TOK_EMBD,-1);
+    if(require_slot(out,"output",-1)) return -1;
+    /* dual band CPU+GPU: si el worker Vulkan está activo, reparte el head */
+    if(!vk_head_dual(logits,x,slot_ptr(m,out),out->type,m->c.dim,m->c.vocab))
+      matmul_q(logits,x,slot_ptr(m,out),out->type,m->c.dim,m->c.vocab,row);
+  }
+  if(m->mem && m->mem->n && m->hs.T){ /* memoria de correcciones: clave = h'[:kd] */
+    if(!m->hs_on) matmul(m->hs.hp,x,(f32*)m->hs.T,m->c.dim,m->c.dim);
+    mem_mix(m->mem,m->hs.hp,logits,NULL,0);
+  }
   return 0;
 }
 

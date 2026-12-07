@@ -189,6 +189,25 @@ int hs_build(hs_row_fn get, void *ud, i32 vocab, i32 dim, const double *Ch, i32 
 int sym_eig(double *M, i32 n, double *w);
 #define HS_NCAND_DEFAULT 4096
 
+/* ── Memoria de correcciones (memory.c / learn.c) ── */
+#define MEM_K 32        /* apuntes vecinos que se combinan por token */
+#define MEM_WT_ONE 16   /* peso u8 de un apunte recién creado (los repasos lo suben) */
+typedef struct { f32 d2; i32 idx; } MemHit;
+typedef struct {
+  i32 kd, n, cap, dim, vocab;   /* dims de clave, apuntes, y el modelo al que pertenece */
+  f32 c, tau, kscale;           /* confianza en el modelo, ancho del kernel, escala int8 */
+  i8 *keys; i32 *kn, *val; u8 *wt;
+  f32 *dist; i8 *q;             /* scratch */
+} CorrMem;
+int  mem_init(CorrMem *M, i32 kd, i32 dim, i32 vocab);
+void mem_free(CorrMem *M);
+void mem_fit_scale(CorrMem *M, const f32 *hp_rows, i32 n);
+int  mem_add(CorrMem *M, const f32 *hp, i32 y);
+i32  mem_knn(CorrMem *M, const f32 *hp, MemHit *hit);
+f32  mem_mix(CorrMem *M, const f32 *hp, f32 *logits, const MemHit *hit, i32 nk);
+int  mem_save(const CorrMem *M, const char *path);
+int  mem_load(CorrMem *M, const char *path, i32 dim, i32 vocab);
+
 typedef struct SHash SHash;
 typedef struct {
   char **tok; i32 n; i32 bos, eos, unk;
@@ -218,6 +237,7 @@ typedef struct {
   size_t conv_state_n, ssm_st_n; /* floats de conv_state/ssm_st (reset en pos 0) */
   /* ShortGPT: salto de bloques redundantes */
   HeadScreen hs; u8 hs_on;    /* criba del head si el archivo trae los slots R_HEAD_* */
+  CorrMem *mem;               /* memoria de correcciones cargada (o NULL) */
   u8 *skip_layer;             /* [n_layers] 1=omitir bloque completo */
   f32 *bi_pre, *bi_post;      /* scratch dim para medir Block Influence */
   f32 *bi_dot, *bi_n2, *bi_n2p; /* acumuladores [n_layers]: dot(pre,post), |post|², |pre|² */
@@ -331,6 +351,10 @@ int model_autodrop(Model *m, const i32 *toks, i32 n, int ndrop);
 int model_head(Model *m, f32 *x, f32 *logits, f32 *row);
 /* Candidatos de la criba: 0 = por defecto, <0 = desactivar, >0 = nº. 0 ok. */
 int model_set_head_cand(Model *m, i32 ncand);
+/* Memoria de correcciones: cargar un .g2bm (necesita modelo --fast-head) / aprender uno. */
+int model_load_memory(Model *m, const char *path);
+int learn_file(Model *m, const char *data_path, const char *out_path, int passes, int max_examples, int kd);
+int learn_eval(Model *m, const char *data_path, const char *mem_path, int max_examples);
 /* Estado final normalizado del último forward (entrada del head). Válido tras
  * model_forward_ex aunque want_logits=0; lo usa la calibración de la criba. */
 static inline const f32 *model_final_state(const Model *m){ return m->buf; }

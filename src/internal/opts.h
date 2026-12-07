@@ -14,6 +14,7 @@ typedef struct {
   uint64_t max_ram_mb;   /* MB (fill_cfg la pasa a bytes) */
   uint64_t seed;
   const char *swap;      /* "@" = ruta por defecto del sistema */
+  const char *memory;    /* memoria de correcciones (.g2bm) */
 } OptsCommon;
 
 void opts_common_init(OptsCommon *o);
