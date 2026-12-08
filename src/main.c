@@ -33,14 +33,15 @@ static void run_print_tok(const char *piece, void *ud){
 static void usage(const char *a0){
   fprintf(stderr,
     "gguf2bin2 - GGUF -> G2BX (own format) -> Qwen3/Llama/LFM2 inference v" G2B_VERSION "\n\n"
-    "  %s pack   <model.gguf> <out.g2bx> [--q4] [--fast-head [R]] [--prune F] [--calib text.txt]\n"
+    "  %s pack   <model.gguf> <out.g2bx> [--q4] [--fast-head [R]] [--prune F] [--imatrix] [--calib text.txt]\n"
+    "                     --imatrix    Q4_0 weighted by measured input importance (better quality)\n"
     "                     --fast-head  head screening: ~1/3 of the head bytes per token\n"
     "                                  (rotated head, R=256 screening columns; +disk, same RAM)\n"
     "                     --prune 0.5  prune 50%% of the FFN by importance\n"
     "                     (MoE effect: fewer weights/token -> more tok/s)\n"
     "  %s info   <model.g2bx|gguf>\n"
     "  %s run    <model> [text] [opts]\n"
-    "      -n N / --n N  tokens to generate (default 64; chat default 256)\n"
+    "      -n N / --n N  tokens to generate (default 64; chat default 1024)\n"
     "      -t TEMP       temperature (0=greedy, default 0.7)\n"
     "      --top-k K     top-k (default 40)\n"
     "      --top-p P     nucleus p (default 0.9)\n"
@@ -88,6 +89,7 @@ static int cmd_pack(int argc, char **argv){
     else if(!strcmp(argv[i],"--q4vvc")||!strcmp(argv[i],"--vvc")){ o.downquant=1; o.out_quant=3; }
     else if(!strcmp(argv[i],"--prune")&&i+1<argc) o.prune=(float)atof(argv[++i]);
     else if(!strcmp(argv[i],"--calib")&&i+1<argc) o.calib_path=argv[++i];
+    else if(!strcmp(argv[i],"--imatrix")) o.imatrix=1;
     else if(!strcmp(argv[i],"--fast-head")){
       o.head_screen=256; /* opcional: nº de columnas de criba */
       if(i+1<argc && argv[i+1][0]>='0' && argv[i+1][0]<='9') o.head_screen=atoi(argv[++i]);
@@ -263,7 +265,7 @@ static int cmd_synth(int argc, char **argv){
 static int cmd_chat(int argc, char **argv){
   if(argc<3){ usage(argv[0]); return 1; }
   const char *path=argv[2];
-  i32 n_tok=256; f32 temp=0.7f; int top_k=40; float top_p=0.9f; float rep_pen=1.05f;
+  i32 n_tok=1024; f32 temp=0.7f; int top_k=40; float top_p=0.9f; float rep_pen=1.05f;
   int no_think=1; int show_think=0;
   const char *sys_txt="You are a helpful assistant.";
   int no_sys=0;

@@ -481,6 +481,26 @@ int model_collect_stats(Model *m, const i32 *toks, i32 n){
 }
 void model_free_stats(Model *m){
   free(m->ffn_stats); m->ffn_stats=NULL; m->collect_stats=0;
+  free(m->imat); m->imat=NULL; m->imat_ntok=0;
+}
+/* imatrix: E[x²] de la entrada de cada matmul. Solo por el prefill batcheado
+ * (arquitecturas densas); devuelve 1 si la arquitectura no lo admite. */
+int model_collect_imatrix(Model *m, const i32 *toks, i32 n){
+  if(!m || !toks || n<=0) return -1;
+  const i32 nq=m->c.n_heads*m->c.head_dim;
+  if(!m->imat){
+    m->imat=calloc((size_t)m->c.n_layers*(size_t)imat_stride(m->c.dim,nq,m->c.hidden_dim),sizeof(double));
+    if(!m->imat) return -1;
+    m->imat_ntok=0;
+  }
+  i32 pos=0;
+  while(pos<n){
+    i32 pb=m->pf_B>0?m->pf_B:8, chunk=n-pos; if(chunk>pb) chunk=pb;
+    int rc=model_prefill(m,toks+pos,chunk,pos,NULL);
+    if(rc) return rc;
+    pos+=chunk;
+  }
+  return 0;
 }
 
 /* ── ShortGPT: Block Influence = 1 - cos(entrada, salida) por bloque ── */

@@ -4,6 +4,15 @@
 #include <string.h>
 #include <math.h>
 
+/* Σx² por columna de una entrada [B][n] (imatrix del empaquetador). */
+static void imat_acc(double *acc, const f32 *x, i32 n, i32 B){
+  #pragma omp parallel for schedule(static) if(n>=1024)
+  for(i32 i=0;i<n;i++){
+    double s=0; for(i32 t=0;t<B;t++){ const double v=x[(size_t)t*n+i]; s+=v*v; }
+    acc[i]+=s;
+  }
+}
+
 /* ── Prefill batcheado: B tokens por pasada de pesos ──
    Cada fila de pesos se lee UNA vez y se reusa para los B tokens del chunk
    (aritmética ×B); cada fila K/V se dequantiza una vez para todo el chunk.
@@ -43,6 +52,7 @@ int model_prefill(Model *m, const i32 *toks, i32 n, i32 pos0, f32 *last_logits){
       Slot *an=slot_get(m,R_ATTN_NORM,L);
       load_vec_f32(m,an,row,dim);
       for(i32 t=0;t<B;t++) rmsnorm(xb+(size_t)t*dim,x+(size_t)t*dim,row,dim,c->eps);
+      if(m->imat) imat_acc(m->imat+imat_off(dim,nq,hid,L,IMAT_ATTN),xb,dim,B);
 
       Slot *wq=slot_get(m,R_ATTN_Q,L);
       Slot *wk=slot_get(m,R_ATTN_K,L);
@@ -114,6 +124,7 @@ int model_prefill(Model *m, const i32 *toks, i32 n, i32 pos0, f32 *last_logits){
 
       Slot *wo=slot_get(m,R_ATTN_O,L);
       if(require_slot(wo,"attn_o",L)) return -1;
+      if(m->imat) imat_acc(m->imat+imat_off(dim,nq,hid,L,IMAT_O),q,nq,B);
       matmul_q_b(xb,q,slot_ptr(m,wo),wo->type,nq,dim,B);
       for(i32 t=0;t<B;t++){
         f32 *xt=x+(size_t)t*dim, *xbt=xb+(size_t)t*dim;
@@ -123,6 +134,7 @@ int model_prefill(Model *m, const i32 *toks, i32 n, i32 pos0, f32 *last_logits){
       Slot *fn=slot_get(m,R_FFN_NORM,L);
       load_vec_f32(m,fn,row,dim);
       for(i32 t=0;t<B;t++) rmsnorm(xb+(size_t)t*dim,x+(size_t)t*dim,row,dim,c->eps);
+      if(m->imat) imat_acc(m->imat+imat_off(dim,nq,hid,L,IMAT_FFN),xb,dim,B);
 
       Slot *wg=slot_get(m,R_FFN_GATE,L);
       Slot *wu=slot_get(m,R_FFN_UP,L);
@@ -148,6 +160,7 @@ int model_prefill(Model *m, const i32 *toks, i32 n, i32 pos0, f32 *last_logits){
           for(i32 i=0;i<hid;i++) st[i]+=fabsf(h[i]);
         }
       }
+      if(m->imat) imat_acc(m->imat+imat_off(dim,nq,hid,L,IMAT_DOWN),hb,hid,B);
       matmul_q_b(xb,hb,slot_ptr(m,wd),wd->type,hid,dim,B);
       for(i32 t=0;t<B;t++){
         f32 *xt=x+(size_t)t*dim, *xbt=xb+(size_t)t*dim;
@@ -167,6 +180,7 @@ int model_prefill(Model *m, const i32 *toks, i32 n, i32 pos0, f32 *last_logits){
       if(model_head(m,m->buf,last_logits,row)) return -1;
       last_logits=NULL;
     }
+    if(m->imat) m->imat_ntok+=B;
     pos0+=B; toks+=B; n-=B;
   }
   return 0;

@@ -132,6 +132,8 @@ typedef struct {
   void *ud;
   int head_screen;      /* criba del head: 0 = no; >0 = columnas de criba (múltiplo de 32,
                            256 recomendado). Calibra con calib_path o el corpus embebido. */
+  int imatrix;          /* 1 = Q4_0 ponderado por la importancia real de cada entrada
+                           (E[x²] medida con calib_path o el corpus embebido) */
 } g2b_pack_opts;
 g2b_error g2b_pack(const char *gguf, const char *out, const g2b_pack_opts *o);
 

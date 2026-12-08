@@ -192,6 +192,49 @@ void q4_0_quant_block(const f32 *x, u8 *dst){
   u16 sd=f32_to_half(best_d); memcpy(dst,&sd,2);
   for(int j=0;j<16;j++) dst[2+j]=(u8)((best_l[j]+8)|((best_l[j+16]+8)<<4));
 }
+/* Q4_0 ponderado por importancia (imatrix): minimiza Σ wᵢ(xᵢ - d·qᵢ)² con
+ * wᵢ = impᵢ·sqrt(σ² + xᵢ²) (σ² = media de x² del bloque). Busca la escala como
+ * q4_0_quant_block y luego la refina alternando redondeo / mínimos cuadrados. */
+void q4_0_quant_block_w(const f32 *x, const f32 *imp, u8 *dst){
+  if(!imp){ q4_0_quant_block(x,dst); return; }
+  f32 amax=0, vmax=0; double s2=0;
+  for(int i=0;i<32;i++){ f32 a=fabsf(x[i]); s2+=(double)x[i]*x[i]; if(a>amax){ amax=a; vmax=x[i]; } }
+  if(!(amax>0.f) || !(amax<3e38f)){ u16 z=f32_to_half(1e-9f); memcpy(dst,&z,2); memset(dst+2,0x88,16); return; }
+  const double sig2=s2/32.0;
+  double w[32]; double wsum=0;
+  for(int i=0;i<32;i++){ double ii=imp[i]>0.f?(double)imp[i]:0.0; w[i]=ii*sqrt(sig2+(double)x[i]*x[i]); wsum+=w[i]; }
+  if(!(wsum>0)){ q4_0_quant_block(x,dst); return; }
+  i8 best_l[32]; f32 best_d=amax/7.f; double best_err=1e300;
+  for(int is=-16; is<=8; is++){
+    const f32 iscale=-(8.f+0.25f*(f32)is)/vmax;
+    i8 l[32]; double sxl=0, sl2=0, sx2=0;
+    for(int i=0;i<32;i++){
+      int q=(int)lroundf(iscale*x[i]); if(q<-8) q=-8; else if(q>7) q=7;
+      l[i]=(i8)q; sxl+=w[i]*x[i]*q; sl2+=w[i]*q*q; sx2+=w[i]*x[i]*x[i];
+    }
+    if(!(sl2>0)) continue;
+    f32 d=half_to_float(f32_to_half((f32)(sxl/sl2)));
+    if(!(d!=0.f)) continue;
+    double err=sx2-2.0*d*sxl+(double)d*d*sl2;
+    if(err<best_err){ best_err=err; best_d=d; memcpy(best_l,l,32); }
+  }
+  if(best_err>=1e300){ q4_0_quant_block(x,dst); return; }
+  for(int it=0; it<4; it++){ /* refinado: redondear con d, recalcular d */
+    i8 l[32]; double sxl=0, sl2=0, sx2=0; const f32 inv=1.f/best_d;
+    for(int i=0;i<32;i++){
+      int q=(int)lroundf(x[i]*inv); if(q<-8) q=-8; else if(q>7) q=7;
+      l[i]=(i8)q; sxl+=w[i]*x[i]*q; sl2+=w[i]*q*q; sx2+=w[i]*x[i]*x[i];
+    }
+    if(!(sl2>0)) break;
+    f32 d=half_to_float(f32_to_half((f32)(sxl/sl2)));
+    if(!(d!=0.f)) break;
+    double err=sx2-2.0*d*sxl+(double)d*d*sl2;
+    if(!(err<best_err*(1.0-1e-9))) break;
+    best_err=err; best_d=d; memcpy(best_l,l,32);
+  }
+  u16 sd=f32_to_half(best_d); memcpy(dst,&sd,2);
+  for(int j=0;j<16;j++) dst[2+j]=(u8)((best_l[j]+8)|((best_l[j+16]+8)<<4));
+}
 /* Q4_0S: escala fp16 UNICA por superbloque de 256 elems (130B vs 144B) */
 static u8 *convert_tensor_q4_0s(const u8 *src, u32 srctype, u64 ne){
   if(ne%256) return NULL;
@@ -252,23 +295,29 @@ static u8 *convert_tensor_q4_0s_psy(const u8 *src, u32 srctype, u64 ne){
   }
   return out;
 }
-static u8 *convert_tensor_q4_0(const u8 *src, u32 srctype, u64 ne){
+static u8 *convert_tensor_q4_0_imp(const u8 *src, u32 srctype, u64 ne, const f32 *imp, u64 rl){
   if(ne%32) return NULL;
+  if(imp && (!rl || rl%32 || ne%rl)) imp=NULL;
   u64 nb=ne/32; u8 *out=malloc(nb*18); if(!out) return NULL;
   u64 bs = ggml_block_size(srctype); /* 1=F32/F16, 32=Q4/Q8, 256=K-quants */
   if(bs<=1){
     u64 st = ggml_type_bytes(srctype)*32;
     #pragma omp parallel for schedule(static)
-    for(i64 b=0;b<(i64)nb;b++){ f32 blk[32]; gguf_dequant(srctype,(u8*)(src+(u64)b*st),blk,32); q4_0_quant_block(blk,out+(u64)b*18); }
+    for(i64 b=0;b<(i64)nb;b++){ f32 blk[32]; gguf_dequant(srctype,(u8*)(src+(u64)b*st),blk,32);
+      if(imp) q4_0_quant_block_w(blk,imp+((u64)b*32)%rl,out+(u64)b*18); else q4_0_quant_block(blk,out+(u64)b*18); }
     return out;
   }
+  if(imp && rl%bs) imp=NULL;
   /* bloques de bs elementos (32 o 256): dequant el bloque entero y re-cuantizar en trozos de 32 */
   u64 src_bytes = ggml_type_bytes(srctype);
   #pragma omp parallel for schedule(static)
   for(i64 sb=0; sb<(i64)(ne/bs); sb++){
     f32 blk[256];
     gguf_dequant(srctype,(u8*)(src+(u64)sb*src_bytes),blk,bs);
-    for(u64 j=0;j<bs;j+=32) q4_0_quant_block(blk+j,out+((u64)sb*bs+j)/32*18);
+    for(u64 j=0;j<bs;j+=32){
+      if(imp) q4_0_quant_block_w(blk+j,imp+((u64)sb*bs+j)%rl,out+((u64)sb*bs+j)/32*18);
+      else q4_0_quant_block(blk+j,out+((u64)sb*bs+j)/32*18);
+    }
   }
   return out;
 }
@@ -545,7 +594,23 @@ skip_prune:
       if(qs){ if(conv_ptr[i]) free(conv_ptr[i]); conv_ptr[i]=qs; src_ptr[i]=qs; slots[i].type=T_Q4_0S; slots[i].nbytes=(u32)(ne_arr[i]/256*130); src_sz[i]=slots[i].nbytes; }
     }
     if(conv && rl%32==0 && slots[i].type!=T_Q4_0S && slots[i].type!=T_Q4_0S_PSY && slots[i].type!=T_Q4_VVC){
-      u8 *q4=convert_tensor_q4_0(src_ptr[i], slots[i].type, ne_arr[i]);
+      f32 *imp=NULL; /* imatrix: E[x²] de la entrada de esta matriz (columna = elemento de fila) */
+      if(ex && ex->imat && slots[i].layer!=0xFFFF && (i32)slots[i].layer<c.n_layers){
+        const i32 nq=c.n_heads*c.head_dim; int which=-1; u64 want=0;
+        switch(slots[i].role){
+          case R_ATTN_Q: case R_ATTN_K: case R_ATTN_V: which=IMAT_ATTN; want=(u64)c.dim; break;
+          case R_ATTN_O: which=IMAT_O; want=(u64)nq; break;
+          case R_FFN_GATE: case R_FFN_UP: which=IMAT_FFN; want=(u64)c.dim; break;
+          case R_FFN_DOWN: which=IMAT_DOWN; want=(u64)c.hidden_dim; break;
+          default: break;
+        }
+        if(which>=0 && rl==want && (imp=malloc(rl*sizeof(f32)))){
+          const double *src_im=ex->imat+imat_off(c.dim,nq,c.hidden_dim,(i32)slots[i].layer,which);
+          for(u64 j=0;j<rl;j++) imp[j]=(f32)src_im[j];
+        }
+      }
+      u8 *q4=convert_tensor_q4_0_imp(src_ptr[i], slots[i].type, ne_arr[i], imp, rl);
+      free(imp);
       if(q4){ conv_ptr[i]=q4; src_ptr[i]=q4; slots[i].type=T_Q4_0; slots[i].nbytes=(u32)(ne_arr[i]/32*18); src_sz[i]=slots[i].nbytes; }
     }
   }

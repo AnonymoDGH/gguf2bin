@@ -156,10 +156,19 @@ typedef struct {
   const f32 *ffn_calib;    /* [n_layers x hidden] de model_collect_stats, o NULL */
   const double *head_cov;  /* [dim x dim] E[h hᵀ] de los estados finales, o NULL */
   i32 head_r;              /* columnas de criba (múltiplo de 32); 0 = sin criba */
+  const double *imat;      /* E[x²] de entradas por capa (layout IMAT_*), o NULL */
 } PackExtras;
+/* layout de Model.imat / PackExtras.imat por capa */
+static inline i64 imat_stride(i32 dim, i32 nq, i32 hid){ return 2*(i64)dim+nq+hid; }
+enum { IMAT_ATTN=0, IMAT_O=1, IMAT_FFN=2, IMAT_DOWN=3 };
+static inline i64 imat_off(i32 dim, i32 nq, i32 hid, i32 L, int which){
+  i64 o = which==IMAT_ATTN?0 : which==IMAT_O?dim : which==IMAT_FFN?(i64)dim+nq : 2*(i64)dim+nq;
+  return (i64)L*imat_stride(dim,nq,hid)+o;
+}
 int g2bx_pack_full(const char *gguf_path, const char *out_path,
                    int downq4, float prune, const PackExtras *ex);
 void q4_0_quant_block(const f32 *x32, u8 *dst18); /* cuantizador Q4_0 del packer */
+void q4_0_quant_block_w(const f32 *x32, const f32 *imp32, u8 *dst18); /* ponderado por importancia */
 void g2bx_set_q4s(int v);
 void g2bx_set_q4s_psy(int v);
 void g2bx_set_q4vvc(int v);
@@ -245,6 +254,9 @@ typedef struct {
   /* recolección de estadísticas FFN para poda calibrada */
   u8 collect_stats;
   f32 *ffn_stats;             /* [n_layers x hidden]: Σ|silu(g)·u| por neurona */
+  /* importancia de entradas para la cuantización (imatrix): Σx² por columna de
+   * cada matmul, por capa: [attn_in dim | o_in nq | ffn_in dim | down_in hid] */
+  double *imat; i64 imat_ntok;
   /* MV/BVH removed in Phase 7; measurements in docs/ROADMAP_PERF.md. */
   /* LoRA inference (apply/save/load). El "entrenamiento" CYBER-mRNA vive en
    * experimental/cyber-mrna (búsqueda estocástica, NO gradiente; ver README). */
@@ -344,6 +356,7 @@ int model_prefill(Model *m, const i32 *toks, i32 n, i32 pos0, f32 *last_logits);
 /* Calibración para poda: acumula Σ|silu(g)·u| por neurona sobre tokens. */
 int model_collect_stats(Model *m, const i32 *toks, i32 n);
 void model_free_stats(Model *m);
+int model_collect_imatrix(Model *m, const i32 *toks, i32 n); /* acumula en m->imat (prefill) */
 /* ShortGPT: mide Block Influence por capa y marca las `ndrop` menos influyentes. */
 int model_autodrop(Model *m, const i32 *toks, i32 n, int ndrop);
 /* Head: logits[vocab] desde el estado final normalizado x (criba si está activa,

@@ -650,13 +650,25 @@ static double *head_calibrate(Model *m, const char *text, i32 *ntok){
   double *C=calloc((size_t)dim*(size_t)dim,sizeof(double));
   if(!C || model_set_ctx(m,WIN+off) || m->ctx<=off){ free(C); free(ids); return NULL; }
   const i32 win=m->ctx-off; i32 n=0;
+  /* prefill por lotes con pf_states (mucho más rápido); si la arquitectura no
+   * lo admite, forward secuencial */
+  f32 *st=malloc((size_t)m->ctx*(size_t)dim*sizeof(f32));
+  i32 *w=malloc((size_t)m->ctx*sizeof(i32));
+  if(!st || !w){ free(st); free(w); free(C); free(ids); return NULL; }
   for(i32 base=0; base<nt; base+=win){
-    i32 pos=0;
-    if(off) model_forward_ex(m,bos,pos++,NULL,0);
-    for(i32 p=base; p<base+win && p<nt; p++){
-      if(ids[p]<0 || ids[p]>=m->c.vocab) continue;
-      model_forward_ex(m,ids[p],pos++,NULL,0);
-      const f32 *h=model_final_state(m);
+    i32 k=0;
+    if(off) w[k++]=bos;
+    for(i32 p=base; p<base+win && p<nt; p++) if(ids[p]>=0 && ids[p]<m->c.vocab) w[k++]=ids[p];
+    m->pf_states=st;
+    int rc=model_prefill(m,w,k,0,NULL);
+    m->pf_states=NULL;
+    if(rc<0) break;
+    if(rc>0) for(i32 j=0;j<k;j++){
+      model_forward_ex(m,w[j],j,NULL,0);
+      memcpy(st+(size_t)j*dim,model_final_state(m),(size_t)dim*sizeof(f32));
+    }
+    for(i32 j=off;j<k;j++){
+      const f32 *h=st+(size_t)j*dim;
       #pragma omp parallel for schedule(static)
       for(i32 a=0;a<dim;a++){
         const double ha=(double)h[a]; double *ca=C+(size_t)a*dim;
@@ -666,6 +678,7 @@ static double *head_calibrate(Model *m, const char *text, i32 *ntok){
     }
     fprintf(stderr,"\rfast-head: calibrating %d/%d tokens",n,nt);
   }
+  free(st); free(w);
   fprintf(stderr,"\n");
   free(ids);
   if(n<dim/8){ free(C); return NULL; }
@@ -689,14 +702,14 @@ static char *calib_corpus_text(void){
 
 g2b_error g2b_pack(const char *gguf, const char *out, const g2b_pack_opts *o){
   if(!gguf || !out) return G2B_ERR_IO;
-  int downq4=0; float prune=0.f; const char *calib=NULL; int oq=0; int head_r=0;
-  if(o){ downq4=o->downquant; prune=o->prune; calib=o->calib_path; oq=o->out_quant; head_r=o->head_screen; }
+  int downq4=0; float prune=0.f; const char *calib=NULL; int oq=0; int head_r=0, imx=0;
+  if(o){ downq4=o->downquant; prune=o->prune; calib=o->calib_path; oq=o->out_quant; head_r=o->head_screen; imx=o->imatrix; }
   if(prune>0.f && (prune<=0.001f||prune>=0.9f)) return G2B_ERR_CONTEXT;
   if(head_r<0 || head_r%32) return G2B_ERR_CONTEXT;
   /* flags globales del packer: fijar los tres en cada llamada (antes un pack
    * Q4_0S dejaba Q4_0S activo para los siguientes g2b_pack del proceso) */
   g2bx_set_q4s(oq==1); g2bx_set_q4s_psy(oq==2); g2bx_set_q4vvc(oq==3);
-  if(prune<=0.f && head_r<=0) return g2bx_pack_prune(gguf,out,downq4,0.f)?G2B_ERR_FORMAT:G2B_OK;
+  if(prune<=0.f && head_r<=0 && !imx) return g2bx_pack_prune(gguf,out,downq4,0.f)?G2B_ERR_FORMAT:G2B_OK;
   /* dos fases: pack completo -> calibrar (poda y/o criba del head) -> repack */
   char tmp[1280];
   snprintf(tmp,sizeof tmp,"%s.calib.g2bx",out);
@@ -725,6 +738,30 @@ g2b_error g2b_pack(const char *gguf, const char *out, const g2b_pack_opts *o){
         fprintf(stderr,"pack: warning: only %d calibration tokens for dim=%d; fast-head recall will suffer (use --calib with >= %d tokens of varied text)\n",nt,m.c.dim,2*m.c.dim);
       ex.head_cov=cov; ex.head_r=head_r;
     }
+  }
+  if(rc==G2B_OK && imx){
+    /* imatrix: ventanas de 256 tokens (con BOS) por el prefill batcheado */
+    char *corpus = text ? NULL : calib_corpus_text();
+    const char *itext = text ? text : (corpus?corpus:"");
+    i32 *ids=NULL; i32 nt=tok_encode(m.tok,itext,&ids); free(corpus);
+    const i32 bos=m.tok->bos; const int off=(bos>=0 && bos<m.c.vocab)?1:0;
+    enum { WIN=256 };
+    i32 *w=malloc((WIN+1)*sizeof(i32)); int ok=(nt>0 && w && !model_set_ctx(&m,WIN+off));
+    for(i32 b=0; ok && b<nt; b+=WIN){
+      i32 k=0; if(off) w[k++]=bos;
+      for(i32 p=b;p<b+WIN && p<nt;p++) if(ids[p]>=0 && ids[p]<m.c.vocab) w[k++]=ids[p];
+      int r=model_collect_imatrix(&m,w,k);
+      if(r){ ok=0; if(r>0) fprintf(stderr,"pack: imatrix needs the batched prefill (dense archs) - skipped\n"); }
+      fprintf(stderr,"\rimatrix: %lld/%d tokens",(long long)m.imat_ntok,nt);
+    }
+    fprintf(stderr,"\n");
+    free(w); free(ids);
+    if(ok && m.imat && m.imat_ntok>0){
+      const i64 n=(i64)m.c.n_layers*imat_stride(m.c.dim,m.c.n_heads*m.c.head_dim,m.c.hidden_dim);
+      for(i64 i=0;i<n;i++) m.imat[i]/=(double)m.imat_ntok;
+      ex.imat=m.imat;
+      if(m.imat_ntok<4096) fprintf(stderr,"pack: warning: imatrix from only %lld tokens (more --calib text = better)\n",(long long)m.imat_ntok);
+    } else if(!ok && m.imat){ free(m.imat); m.imat=NULL; }
   }
   if(rc==G2B_OK && prune>0.f){
     i32 maxtok=768; i32 ctx=m.c.seq_len>0?(m.c.seq_len<maxtok?m.c.seq_len:maxtok):maxtok;
